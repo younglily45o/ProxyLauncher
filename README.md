@@ -45,3 +45,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 .\ChatGPTProxyLauncher.exe --check | Out-Host
 .\ChatGPTProxyLauncher.exe --check 7890 | Out-Host
 ```
+
+## 许可证
+
+ChatGPT 代理启动器采用 [MIT License](./LICENSE)，版权归 younglily45o 所有。
