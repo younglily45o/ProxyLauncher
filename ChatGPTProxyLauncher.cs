@@ -148,13 +148,39 @@ internal static class ProxyApp {
         }
         return null;
     }
-    public static bool IsOpen() {
-        using(var self=Process.GetCurrentProcess()) {
-            var list=Process.GetProcessesByName("ChatGPT");
-            try {foreach(var p in list) if(p.SessionId==self.SessionId) return true;}
-            finally {foreach(var p in list) p.Dispose();}
-            return false;
+    // Pin each matching process before checking its image path and sending a close request.
+    static int VisitInstances(string app, Action<Process> visit) {
+        string name=Path.GetFileNameWithoutExtension(app);
+        var list=Process.GetProcessesByName(name);
+        int count=0;
+        try {
+            using(var self=Process.GetCurrentProcess()) {
+                foreach(var p in list) {
+                    try {
+                        if(p.SessionId!=self.SessionId) continue;
+                        var pinned=p.SafeHandle;
+                        if(p.HasExited || !String.Equals(p.MainModule.FileName,app,StringComparison.OrdinalIgnoreCase)) continue;
+                        count++;
+                        if(visit!=null) visit(p);
+                    } catch(InvalidOperationException) { if(!p.HasExited) throw; }
+                      catch(System.ComponentModel.Win32Exception) { if(!p.HasExited) throw; }
+                }
+            }
+        } finally { foreach(var p in list) p.Dispose(); }
+        return count;
+    }
+    public static bool IsOpen(string app) { return VisitInstances(app,null)>0; }
+    public static async Task<bool> CloseAndWait(string app, bool force) {
+        VisitInstances(app,delegate(Process p) {
+            if(force) p.Kill();
+            else if(p.MainWindowHandle!=IntPtr.Zero) p.CloseMainWindow();
+        });
+        var timer=Stopwatch.StartNew();
+        while(IsOpen(app)) {
+            if(timer.ElapsedMilliseconds>=8000) return false;
+            await Task.Delay(250);
         }
+        return true;
     }
 }
 
@@ -165,7 +191,7 @@ internal sealed class MainWindow : Form {
     readonly NumericUpDown port=new NumericUpDown {Minimum=1,Maximum=65535,Value=7890,Width=82};
     readonly Timer monitor=new Timer();
     readonly Label target,connection,observed,message;
-    readonly Button start,test;
+    readonly Button start,restart,test;
     string app; bool checking; LocalProxy selected;
     static string PrefPath {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ChatGPTProxyLauncher","port.txt");}}
     void LoadPreferences() {
@@ -199,15 +225,17 @@ internal sealed class MainWindow : Form {
         observed=Line(""); grid.Controls.Add(observed);
         var actions=new FlowLayoutPanel {Dock=DockStyle.Fill,WrapContents=false,Padding=new Padding(0,5,0,0)};
         start=ButtonFor("用代理启动 ChatGPT",180); start.BackColor=Color.FromArgb(29,78,143); start.ForeColor=Color.White;
-        test=ButtonFor("重新检测",112); actions.Controls.Add(start); actions.Controls.Add(test); grid.Controls.Add(actions);
+        restart=ButtonFor("重启 ChatGPT",138); test=ButtonFor("重新检测",112);
+        actions.Controls.Add(start); actions.Controls.Add(restart); actions.Controls.Add(test); grid.Controls.Add(actions);
         message=Line(""); grid.Controls.Add(message);
         var foot=Line("端口更改会在下次启动 ChatGPT 时生效。"); foot.ForeColor=Color.DimGray; grid.Controls.Add(foot);
         ResetTarget();
-        automatic.CheckedChanged+=async delegate {if(automatic.Checked) {ResetTarget(); await Check(false);}};
+        automatic.CheckedChanged+=async delegate {if(automatic.Checked) {ResetTarget(); await Check(LauncherAction.Check);}};
         manual.CheckedChanged+=delegate {if(manual.Checked) ResetTarget();};
         port.ValueChanged+=delegate {if(manual.Checked) ResetTarget();};
-        start.Click+=async delegate {await Check(true);}; test.Click+=async delegate {await Check(false);};
-        Shown+=async delegate {await Check(false); if(!IsDisposed) monitor.Start();};
+        start.Click+=async delegate {await Check(LauncherAction.Start);}; restart.Click+=async delegate {await Check(LauncherAction.Restart);};
+        test.Click+=async delegate {await Check(LauncherAction.Check);};
+        Shown+=async delegate {await Check(LauncherAction.Check); if(!IsDisposed) monitor.Start();};
         monitor.Interval=1000; monitor.Tick+=delegate {
             if(app==null || checking || selected==null) return;
             try {string who=ProxyApp.Observed(app,selected); if(who!=null)
@@ -225,9 +253,23 @@ internal sealed class MainWindow : Form {
     }
     Label Line(string s) {return new Label {Text=s,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true};}
     Button ButtonFor(string s,int w) {return new Button {Text=s,Width=w,Height=38,FlatStyle=FlatStyle.Flat,Margin=new Padding(0,0,12,0)};}
-    async Task Check(bool launch) {
+    enum LauncherAction { Check, Start, Restart }
+    async Task<bool> QuitForRestart(string appPath) {
+        message.Text="正在请求 ChatGPT 正常退出…";
+        if(await ProxyApp.CloseAndWait(appPath,false)) return true;
+        if(IsDisposed) return false;
+        var choice=MessageBox.Show(this,
+            "ChatGPT 仍在运行，可能已缩到托盘。强制关闭可能丢失未保存的内容。要强制关闭并重新启动吗？",
+            "重启 ChatGPT",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2);
+        if(choice!=DialogResult.Yes) {message.Text="已取消重启。可从系统托盘退出 ChatGPT 后再试。"; return false;}
+        message.Text="正在等待 ChatGPT 进程结束…";
+        if(!await ProxyApp.CloseAndWait(appPath,true))
+            throw new Exception("ChatGPT 仍未完全退出，请从系统托盘退出后重试。");
+        return true;
+    }
+    async Task Check(LauncherAction action) {
         if(checking) return;
-        checking=true; automatic.Enabled=manual.Enabled=port.Enabled=start.Enabled=test.Enabled=false;
+        checking=true; automatic.Enabled=manual.Enabled=port.Enabled=start.Enabled=restart.Enabled=test.Enabled=false;
         try {
             selected=null; observed.Text="连接记录　尚未观察到连接";
             connection.Text="代理检测　检测中…"; message.Text="";
@@ -243,12 +285,17 @@ internal sealed class MainWindow : Form {
             var snapshot=selected;
             await Task.Run(delegate {ProxyApp.Probe(snapshot);});
             if(IsDisposed) return; connection.Text="代理检测　通过　·　"+selected.Port+" 接受了 HTTPS 隧道请求";
-            if(app==null || !File.Exists(app)) app=await Task.Run((Func<string>)ProxyApp.FindApp);
+            if(action==LauncherAction.Restart || app==null || !File.Exists(app)) app=await Task.Run((Func<string>)ProxyApp.FindApp);
             if(IsDisposed) return;
-            if(ProxyApp.IsOpen()) message.Text="ChatGPT 已在运行。要应用此端口，请保存工作并完全退出 ChatGPT（包括托盘），再点击启动。";
-            else if(launch) {
+            bool running=ProxyApp.IsOpen(app);
+            if(running && action!=LauncherAction.Restart) {
+                message.Text="ChatGPT 已在运行。保存工作后，点击“重启 ChatGPT”以应用所选端口。";
+            } else if(action!=LauncherAction.Check) {
+                if(running && !await QuitForRestart(app)) return;
+                if(IsDisposed) return;
+                if(ProxyApp.IsOpen(app)) throw new Exception("检测到 ChatGPT 已重新打开，请稍后重试。");
                 using(var p=Process.Start(ProxyApp.StartInfo(app,snapshot))) {}
-                message.Text="已发送启动请求。在 ChatGPT 发一条消息，即可查看连接记录。";
+                message.Text="已用所选代理发送启动请求。在 ChatGPT 发一条消息，即可查看连接记录。";
             } else message.Text="已找到 ChatGPT。点击“用代理启动 ChatGPT”即可使用所选端口。";
         } catch(Exception e) {
             if(!IsDisposed) {
@@ -256,7 +303,7 @@ internal sealed class MainWindow : Form {
                 if(connection.Text.Contains("检测中")) connection.Text="代理检测　未通过";
                 message.Text=e.GetBaseException().Message;
             }
-        } finally {checking=false; if(!IsDisposed) {automatic.Enabled=manual.Enabled=start.Enabled=test.Enabled=true; port.Enabled=manual.Checked;}}
+        } finally {checking=false; if(!IsDisposed) {automatic.Enabled=manual.Enabled=start.Enabled=restart.Enabled=test.Enabled=true; port.Enabled=manual.Checked;}}
     }
 }
 internal static class Program {
